@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A Million Suns in Orbit — interactive globe</title>
+<style>
+  :root {
+    --bg: #05070d; --panel: rgba(12, 16, 26, 0.82); --ink: #e9edf5; --ink2: #9aa4b8;
+    --accent: #f4b860; --line: rgba(255, 255, 255, 0.12);
+  }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  #scene { position: fixed; inset: 0; }
+  .panel { position: fixed; left: 12px; right: 12px; bottom: 12px; max-width: 420px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    padding: 14px 16px; backdrop-filter: blur(8px); }
+  h1 { font-size: 15px; margin: 0 0 2px; font-weight: 600; }
+  .sub { color: var(--ink2); font-size: 12px; margin-bottom: 10px; }
+  .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+  .row label { width: 92px; color: var(--ink2); font-size: 12px; }
+  .row input[type=range] { flex: 1; accent-color: var(--accent); }
+  .val { width: 86px; text-align: right; font-variant-numeric: tabular-nums; }
+  .presets { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 4px; }
+  .presets button { background: transparent; color: var(--ink); border: 1px solid var(--line);
+    border-radius: 999px; padding: 5px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+  .presets button.on { border-color: var(--accent); color: var(--accent); }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; margin-top: 10px;
+    padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; }
+  .stats b { display: block; font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stats span { color: var(--ink2); }
+  .legend { display: flex; gap: 14px; font-size: 11px; color: var(--ink2); margin-top: 8px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+  .credit { position: fixed; top: 10px; right: 12px; font-size: 11px; color: var(--ink2); text-align: right; }
+  @media (max-width: 500px) { .sub { display: none; } .panel { padding: 12px; } }
+  #msg { position: fixed; top: 10px; left: 12px; font-size: 12px; color: var(--ink2); }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="msg">Loading…</div>
+<div class="credit">Simulated constellation · circular orbits<br>Code Beyond the Earth</div>
+
+<div class="panel">
+  <h1>A million suns in orbit</h1>
+  <div class="sub">Synthetic Starmind-like shells, 500–1,002 km. Drag to rotate, pinch or scroll to zoom.</div>
+
+  <div class="presets" id="presets">
+    <button data-n="10000">Starlink today · 10k</button>
+    <button data-n="100000">10 % · 2035</button>
+    <button data-n="500000">50 % · 2038</button>
+    <button data-n="1000000">1M · 2040</button>
+  </div>
+
+  <div class="row">
+    <label for="nSlider">Satellites</label>
+    <input id="nSlider" type="range" min="3" max="6" step="0.01" value="4">
+    <span class="val" id="nVal">10,000</span>
+  </div>
+  <div class="row">
+    <label for="speed">Time speed</label>
+    <input id="speed" type="range" min="0" max="4" step="0.01" value="2">
+    <span class="val" id="speedVal">×100</span>
+  </div>
+
+  <div class="legend">
+    <span><i class="dot" style="background:#ffd98a"></i>sunlit</span>
+    <span><i class="dot" style="background:#3b5a9a"></i>in Earth's shadow</span>
+  </div>
+
+  <div class="stats">
+    <div><b id="litPct">–</b><span>in sunlight right now</span></div>
+    <div><b id="simTime">–</b><span>simulated time (UTC)</span></div>
+    <div><b id="reentryRate">–</b><span>re-entries per day</span></div>
+    <div><b id="flashCount">0</b><span>burned up so far</span></div>
+  </div>
+</div>
+
+<!-- three.js loaded as an ES module from jsDelivr -->
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+// ---------------------------------------------------------------------------
+// Units: 1 scene unit = 1 Earth radius. Physics is done in kilometres/seconds
+// and converted only when we place things in the scene.
+// ---------------------------------------------------------------------------
+const R_EARTH_KM = 6371.0;
+const MU = 398600.4418;                 // km^3 / s^2
+const SIDEREAL_DAY_S = 86164.1;
+const MAX_SATS = 1_000_000;
+
+// Starmind-like shells: [altitude km, inclination deg, share of satellites].
+// These are illustrative, not SpaceX's real shell table (which is not public).
+const SHELLS = [
+  [500, 53.0, 0.30], [600, 53.0, 0.20], [700, 70.0, 0.15],
+  [800, 98.6, 0.15, true],                 // dawn–dusk SSO (replaces the old 97.6° entry)
+  [1002, 53.0, 0.10], [1002, 99.5, 0.10],  // SSO inclination at 1,002 km
+];
+
+// ---------------------------------------------------------------------------
+// 1. Renderer, scene, camera, controls
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById("scene");
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(40, 1, 0.01, 100);
+camera.position.set(2.2, 1.4, 3.4);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.minDistance = 1.3;
+controls.maxDistance = 12;
+
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  // On tall (phone) screens: pull the camera back and lift the globe above the panel
+  const portrait = w / h < 0.8;
+  camera.setViewOffset(w, h, 0, portrait ? h * 0.17 : 0, w, h);
+  camera.position.setLength(portrait ? 6.8 : 4.3);
+  camera.updateProjectionMatrix();
+}
+window.addEventListener("resize", resize);
+resize();
+
+// ---------------------------------------------------------------------------
+// 2. The Sun direction (fixed in inertial space for this demo)
+// We use the Sun on the March equinox: along +X in the inertial frame.
+// Scene frame mapping: inertial (x, y, z) -> scene (x, z, -y), so that the
+// Earth's spin axis (inertial z) points "up" (scene y).
+// ---------------------------------------------------------------------------
+const sunInertial = new THREE.Vector3(1, 0, 0);
+const toScene = (v) => new THREE.Vector3(v.x, v.z, -v.y);
+const sunScene = toScene(sunInertial).normalize();
+
+const sunLight = new THREE.DirectionalLight(0xffffff, 2.2);
+sunLight.position.copy(sunScene).multiplyScalar(10);
+scene.add(sunLight);
+scene.add(new THREE.AmbientLight(0x334466, 0.35));
+
+// ---------------------------------------------------------------------------
+// 3. The Earth: a textured sphere that spins once per sidereal day
+// ---------------------------------------------------------------------------
+const earthMat = new THREE.MeshPhongMaterial({ color: 0x1d3b6e, shininess: 8 });
+const earth = new THREE.Mesh(new THREE.SphereGeometry(1, 96, 64), earthMat);
+scene.add(earth);
+new THREE.TextureLoader().load(
+  "https://cdn.jsdelivr.net/gh/mrdoob/three.js@r160/examples/textures/planets/earth_atmos_2048.jpg",
+  (tex) => { tex.colorSpace = THREE.SRGBColorSpace; earthMat.map = tex; earthMat.color.set(0xffffff); earthMat.needsUpdate = true; },
+  undefined,
+  () => { /* No texture? A plain blue globe still works. */ }
+);
+
+// Thin atmosphere glow: a slightly larger back-facing sphere
+const atmo = new THREE.Mesh(
+  new THREE.SphereGeometry(1.025, 64, 48),
+  new THREE.MeshBasicMaterial({ color: 0x5aa0ff, transparent: true, opacity: 0.08, side: THREE.BackSide })
+);
+scene.add(atmo);
+
+// A faint starfield so rotation feels like motion
+{
+  const g = new THREE.BufferGeometry(), n = 2500, p = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const v = new THREE.Vector3().randomDirection().multiplyScalar(40);
+    p.set([v.x, v.y, v.z], i * 3);
+  }
+  g.setAttribute("position", new THREE.BufferAttribute(p, 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0x8090b0, size: 0.06, sizeAttenuation: true })));
+}
+
+// ---------------------------------------------------------------------------
+// 4. The constellation
+// Each satellite is stored as orbital elements, not positions:
+//   radius (Earth radii), inclination, RAAN, initial phase, mean motion.
+// The GPU turns these into a position every frame (see vertex shader).
+// That is what makes a million moving points cheap.
+// ---------------------------------------------------------------------------
+const orbitA = new Float32Array(MAX_SATS * 4);   // radius, inc, raan, phase0
+const orbitN = new Float32Array(MAX_SATS);       // mean motion [rad/s]
+
+function randomShell() {
+  let r = Math.random(), acc = 0;
+  for (const s of SHELLS) { acc += s[2]; if (r <= acc) return s; }
+  return SHELLS[SHELLS.length - 1];
+}
+
+// Fill all slots once; the slider just changes how many we draw.
+for (let i = 0; i < MAX_SATS; i++) {
+  const [alt, inc, , dawnDusk] = randomShell();   // skip the share, take the flag
+  const aKm = R_EARTH_KM + alt;
+  orbitA[i * 4 + 0] = aKm / R_EARTH_KM;
+  orbitA[i * 4 + 1] = THREE.MathUtils.degToRad(inc);
+  // Dawn–dusk: orbit normal points at the Sun (+X), so RAAN = 90°.
+  // Small scatter keeps it from collapsing into a single ring.
+  orbitA[i * 4 + 2] = dawnDusk
+    ? Math.PI / 2 + (Math.random() - 0.5) * 0.05
+    : Math.random() * Math.PI * 2;
+  orbitA[i * 4 + 3] = Math.random() * Math.PI * 2;   // where along the orbit it starts
+  orbitN[i] = Math.sqrt(MU / (aKm * aKm * aKm));
+}
+
+const satGeo = new THREE.BufferGeometry();
+// three.js needs a "position" attribute even though the shader ignores it.
+satGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(MAX_SATS * 3), 3));
+satGeo.setAttribute("orbit", new THREE.BufferAttribute(orbitA, 4));
+satGeo.setAttribute("meanMotion", new THREE.BufferAttribute(orbitN, 1));
+satGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 2);  // skip CPU bounds on 1M dummy points
+
+const satMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  uniforms: {
+    uTime: { value: 0 },                 // simulated seconds since start
+    uSun: { value: sunScene.clone() },   // unit vector, scene frame
+    uPixelRatio: { value: renderer.getPixelRatio() },
+    uSizeScale: { value: 1.0 },          // points shrink as the count grows
+    uAlpha: { value: 1.0 },              // and get fainter, so a million still reads
+  },
+  vertexShader: /* glsl */`
+    attribute vec4 orbit;        // x: radius, y: inclination, z: RAAN, w: initial phase
+    attribute float meanMotion;  // rad/s
+    uniform float uTime, uPixelRatio, uSizeScale;
+    uniform vec3 uSun;
+    varying float vLit;
+
+    void main() {
+      float r = orbit.x, inc = orbit.y, raan = orbit.z;
+      float u = orbit.w + meanMotion * uTime;             // argument of latitude now
+
+      // Circular orbit in the inertial frame:
+      // p points to the ascending node, q is 90 degrees ahead in the orbital plane.
+      vec3 p = vec3(cos(raan), sin(raan), 0.0);
+      vec3 q = vec3(-sin(raan) * cos(inc), cos(raan) * cos(inc), sin(inc));
+      vec3 eci = r * (cos(u) * p + sin(u) * q);
+
+      // Inertial -> scene axes (z up becomes y up)
+      vec3 pos = vec3(eci.x, eci.z, -eci.y);
+
+      // Cylindrical shadow test (same as orbital_dc.is_sunlit in Python)
+      float along = dot(pos, uSun);
+      float perp = length(pos - along * uSun);
+      vLit = (along > 0.0 || perp > 1.0) ? 1.0 : 0.0;
+
+      vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+      gl_Position = projectionMatrix * mv;
+      float base = mix(1.6, 2.6, vLit) * uSizeScale;
+      gl_PointSize = base * uPixelRatio * (3.0 / -mv.z);
+    }
+  `,
+  fragmentShader: /* glsl */`
+    uniform float uAlpha;
+    varying float vLit;
+    void main() {
+      // Round, soft-edged points
+      float d = length(gl_PointCoord - 0.5);
+      if (d > 0.5) discard;
+      float alpha = smoothstep(0.5, 0.15, d);
+      vec3 lit = vec3(1.0, 0.85, 0.54);
+      vec3 dark = vec3(0.23, 0.35, 0.60);
+      vec3 col = mix(dark, lit, vLit);
+      gl_FragColor = vec4(col, uAlpha * alpha * mix(0.35, 0.9, vLit));
+    }
+  `,
+});
+const sats = new THREE.Points(satGeo, satMat);
+sats.frustumCulled = false;
+scene.add(sats);
+
+const LIFETIME_YR = 5;                     // replacement cycle, same as the notebook
+const MAX_FLASHES = 2000;
+const FLASH_LIFE_S = 2.5;                  // how long a flash glows, in real seconds
+const REENTRY_R = 1 + 80 / R_EARTH_KM;     // ~80 km altitude, where satellites break up
+
+const flashPos = new Float32Array(MAX_FLASHES * 3);
+const flashBirth = new Float32Array(MAX_FLASHES).fill(-1e6);   // "born long ago" = invisible
+const flashGeo = new THREE.BufferGeometry();
+flashGeo.setAttribute("position", new THREE.BufferAttribute(flashPos, 3));
+flashGeo.setAttribute("birth", new THREE.BufferAttribute(flashBirth, 1));
+flashGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 2);
+
+const flashMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  uniforms: {
+    uNow: { value: 0 },                    // real seconds since page load
+    uLife: { value: FLASH_LIFE_S },
+    uPixelRatio: { value: renderer.getPixelRatio() },
+  },
+  vertexShader: /* glsl */`
+    attribute float birth;
+    uniform float uNow, uLife, uPixelRatio;
+    varying float vGlow;
+    void main() {
+      float age = uNow - birth;
+      // Fast rise (0.08 s), then exponential fade; zero outside the lifetime
+      vGlow = (age < 0.0 || age > uLife) ? 0.0 : smoothstep(0.0, 0.08, age) * exp(-1.6 * age);
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_Position = projectionMatrix * mv;
+      gl_PointSize = vGlow * 26.0 * uPixelRatio * (3.0 / -mv.z);
+    }
+  `,
+  fragmentShader: /* glsl */`
+    varying float vGlow;
+    void main() {
+      float d = length(gl_PointCoord - 0.5);
+      if (d > 0.5 || vGlow <= 0.0) discard;
+      float core = smoothstep(0.5, 0.0, d);
+      vec3 col = mix(vec3(1.0, 0.45, 0.12), vec3(1.0, 0.95, 0.85), core * core);  // orange rim, white core
+      gl_FragColor = vec4(col, core * vGlow);
+    }
+  `,
+});
+const flashes = new THREE.Points(flashGeo, flashMat);
+flashes.frustumCulled = false;
+scene.add(flashes);
+
+let flashHead = 0, flashTotal = 0;
+
+// Draw an integer count from a Poisson distribution with mean mu.
+function poisson(mu) {
+  if (mu > 30) {                           // Knuth's loop gets slow (and exp(-mu) underflows):
+    return Math.max(0, Math.round(mu + Math.sqrt(mu) * gaussian()));  // use the normal approximation
+  }
+  const L = Math.exp(-mu);
+  let k = 0, p = 1;
+  do { k++; p *= Math.random(); } while (p > L);
+  return k - 1;
+}
+function gaussian() {                      // Box–Muller
+  return Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
+}
+
+// Place one re-entry at a random point, uniformly over the sphere.
+// Pick a random satellite on screen and burn it up below its current position.
+function spawnFlash(nowS, simT) {
+  const s = Math.floor(Math.random() * nDrawn);
+  const r = orbitA[s * 4], inc = orbitA[s * 4 + 1], raan = orbitA[s * 4 + 2];
+  const u = orbitA[s * 4 + 3] + orbitN[s] * simT;
+  // Same circular-orbit maths as the vertex shader (inertial frame)
+  const ex = Math.cos(u) * Math.cos(raan) - Math.sin(u) * Math.sin(raan) * Math.cos(inc);
+  const ey = Math.cos(u) * Math.sin(raan) + Math.sin(u) * Math.cos(raan) * Math.cos(inc);
+  const ez = Math.sin(u) * Math.sin(inc);
+  const i = flashHead;
+  // Unit vector times re-entry radius, mapped to scene axes (x, z, -y)
+  flashPos[i * 3 + 0] = REENTRY_R * ex;
+  flashPos[i * 3 + 1] = REENTRY_R * ez;
+  flashPos[i * 3 + 2] = -REENTRY_R * ey;
+  flashBirth[i] = nowS;
+  flashHead = (flashHead + 1) % MAX_FLASHES;
+  flashTotal++;
+}
+
+// ---------------------------------------------------------------------------
+// 5. UI wiring
+// ---------------------------------------------------------------------------
+const fmt = new Intl.NumberFormat("en-US");
+const nSlider = document.getElementById("nSlider");
+const speedSlider = document.getElementById("speed");
+let nDrawn = 10000, timeScale = 100;
+
+function setCount(n) {
+  nDrawn = Math.round(Math.min(MAX_SATS, Math.max(1000, n)));
+  satGeo.setDrawRange(0, nDrawn);
+  // Keep the picture readable: smaller points when there are many of them
+  const decades = Math.log10(nDrawn / 1000);                 // 0 at 1k, 3 at 1M
+  satMat.uniforms.uSizeScale.value = THREE.MathUtils.clamp(1.6 - 0.3 * decades, 0.6, 1.6);
+  satMat.uniforms.uAlpha.value = THREE.MathUtils.clamp(1.0 - 0.22 * decades, 0.3, 1.0);
+  document.getElementById("nVal").textContent = fmt.format(nDrawn);
+  nSlider.value = Math.log10(nDrawn);
+  document.querySelectorAll("#presets button").forEach((b) => b.classList.toggle("on", +b.dataset.n === nDrawn));
+}
+nSlider.addEventListener("input", () => setCount(10 ** +nSlider.value));
+document.querySelectorAll("#presets button").forEach((b) => b.addEventListener("click", () => setCount(+b.dataset.n)));
+
+function setSpeed() {
+  timeScale = Math.round(10 ** +speedSlider.value);
+  document.getElementById("speedVal").textContent = "×" + fmt.format(timeScale);
+}
+speedSlider.addEventListener("input", setSpeed);
+setSpeed();
+setCount(10000);
+
+// Share of satellites in sunlight, estimated on the CPU from a 4,000-sat sample.
+// It is the same maths as the shader, so the number matches what you see.
+function litShare(t) {
+  const m = Math.min(nDrawn, 4000), step = nDrawn / m;
+  let lit = 0;
+  for (let k = 0; k < m; k++) {
+    const i = Math.floor(k * step);
+    const r = orbitA[i * 4], inc = orbitA[i * 4 + 1], raan = orbitA[i * 4 + 2];
+    const u = orbitA[i * 4 + 3] + orbitN[i] * t;
+    const px = Math.cos(raan), py = Math.sin(raan);
+    const qx = -Math.sin(raan) * Math.cos(inc), qy = Math.cos(raan) * Math.cos(inc), qz = Math.sin(inc);
+    const ex = r * (Math.cos(u) * px + Math.sin(u) * qx);
+    const ey = r * (Math.cos(u) * py + Math.sin(u) * qy);
+    const ez = r * (Math.sin(u) * qz);
+    const along = ex * sunInertial.x + ey * sunInertial.y + ez * sunInertial.z;   // Sun is +X here
+    const perp = Math.hypot(ey, ez);
+    if (along > 0 || perp > 1) lit++;
+  }
+  return lit / m;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Animation loop
+// ---------------------------------------------------------------------------
+const start = new Date(Date.UTC(2027, 2, 20, 12, 0, 0));   // March equinox, Sun along +X
+let simT = 0, last = performance.now(), statTimer = 0;
+document.getElementById("msg").textContent = "";
+
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  simT += dt * timeScale;
+
+  satMat.uniforms.uTime.value = simT;
+
+  // Re-entries: steady-state replacement rate for the satellites on screen
+  const nowS = now / 1000;
+  const lambdaPerDay = nDrawn / LIFETIME_YR / 365.25;
+  const mu = (lambdaPerDay / 86400) * dt * timeScale;   // expected re-entries this frame
+  const k = Math.min(poisson(mu), 200);                 // cap keeps one frame cheap
+  for (let j = 0; j < k; j++) spawnFlash(nowS, simT);
+  if (k > 0) {
+    flashGeo.attributes.position.needsUpdate = true;
+    flashGeo.attributes.birth.needsUpdate = true;
+  }
+  flashMat.uniforms.uNow.value = nowS;
+
+  // Earth spins under the (inertial) satellites; texture offset puts the
+  // sub-solar point at local noon at the start time.
+  earth.rotation.y = (simT / SIDEREAL_DAY_S) * Math.PI * 2 + Math.PI;
+
+  statTimer += dt;
+  if (statTimer > 0.25) {
+    statTimer = 0;
+    document.getElementById("litPct").textContent = Math.round(100 * litShare(simT)) + " %";
+    const d = new Date(start.getTime() + simT * 1000);
+    document.getElementById("simTime").textContent = d.toISOString().slice(5, 16).replace("T", " ");
+    document.getElementById("reentryRate").textContent = fmt.format(Math.round(nDrawn / LIFETIME_YR / 365.25));
+    document.getElementById("flashCount").textContent = fmt.format(flashTotal);
+  }
+
+  controls.update();
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
