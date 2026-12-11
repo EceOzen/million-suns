@@ -39,11 +39,11 @@
 <body>
 <canvas id="scene"></canvas>
 <div id="msg">Loading…</div>
-<div class="credit">Simulated constellation · circular orbits<br>Code Beyond the Earth</div>
+<div class="credit">FCC nominal bands · satellite placement simulated<br>Code Beyond the Earth</div>
 
 <div class="panel">
   <h1>A million suns in orbit</h1>
-  <div class="sub">Synthetic Starmind-like shells, 500–1,002 km. Drag to rotate, pinch or scroll to zoom.</div>
+  <div class="sub">Starmind's six nominal FCC bands, 550–1,002 km. Drag to rotate, pinch or scroll to zoom.</div>
 
   <div class="presets" id="presets">
     <button data-n="10000">Starlink today · 10k</button>
@@ -97,12 +97,13 @@ const MU = 398600.4418;                 // km^3 / s^2
 const SIDEREAL_DAY_S = 86164.1;
 const MAX_SATS = 1_000_000;
 
-// Starmind-like shells: [altitude km, inclination deg, share of satellites].
-// These are illustrative, not SpaceX's real shell table (which is not public).
+// Starmind shells: the six nominal bands in FCC Order DA 26-1273 (25 Nov 2026).
+// [altitude km (band midpoint), inclination deg, share of satellites, dawnDusk?]
+// Shares per band and the local time of the sun-synchronous bands are NOT public:
+// here they are equal shares, and only the 575 km band is assumed to fly dawn–dusk.
 const SHELLS = [
-  [500, 53.0, 0.30], [600, 53.0, 0.20], [700, 70.0, 0.15],
-  [800, 98.6, 0.15, true],                 // dawn–dusk SSO (replaces the old 97.6° entry)
-  [1002, 53.0, 0.10], [1002, 99.5, 0.10],  // SSO inclination at 1,002 km
+  [559, 29.0, 1 / 6], [575, 97.7, 1 / 6, true], [702, 30.0, 1 / 6],
+  [725, 97.2, 1 / 6], [962, 30.0, 1 / 6], [985, 99.4, 1 / 6],
 ];
 
 // ---------------------------------------------------------------------------
@@ -196,15 +197,11 @@ function randomShell() {
 
 // Fill all slots once; the slider just changes how many we draw.
 for (let i = 0; i < MAX_SATS; i++) {
-  const [alt, inc, , dawnDusk] = randomShell();   // skip the share, take the flag
+  const [alt, inc, , dawnDusk] = randomShell();
   const aKm = R_EARTH_KM + alt;
   orbitA[i * 4 + 0] = aKm / R_EARTH_KM;
   orbitA[i * 4 + 1] = THREE.MathUtils.degToRad(inc);
-  // Dawn–dusk: orbit normal points at the Sun (+X), so RAAN = 90°.
-  // Small scatter keeps it from collapsing into a single ring.
-  orbitA[i * 4 + 2] = dawnDusk
-    ? Math.PI / 2 + (Math.random() - 0.5) * 0.05
-    : Math.random() * Math.PI * 2;
+  orbitA[i * 4 + 2] = dawnDusk ? Math.PI / 2 + (Math.random() - 0.5) * 0.05 : Math.random() * Math.PI * 2;
   orbitA[i * 4 + 3] = Math.random() * Math.PI * 2;   // where along the orbit it starts
   orbitN[i] = Math.sqrt(MU / (aKm * aKm * aKm));
 }
@@ -277,6 +274,11 @@ const sats = new THREE.Points(satGeo, satMat);
 sats.frustumCulled = false;
 scene.add(sats);
 
+// ---------------------------------------------------------------------------
+// 4b. Re-entry flashes
+// A fixed pool of points used as a ring buffer: each new re-entry overwrites
+// the oldest slot. Each point stores where it happened and when (real time).
+// ---------------------------------------------------------------------------
 const LIFETIME_YR = 5;                     // replacement cycle, same as the notebook
 const MAX_FLASHES = 2000;
 const FLASH_LIFE_S = 2.5;                  // how long a flash glows, in real seconds
@@ -342,18 +344,17 @@ function gaussian() {                      // Box–Muller
   return Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
 }
 
-// Place one re-entry at a random point, uniformly over the sphere.
 // Pick a random satellite on screen and burn it up below its current position.
 function spawnFlash(nowS, simT) {
-  const s = Math.floor(Math.random() * nDrawn);
-  const r = orbitA[s * 4], inc = orbitA[s * 4 + 1], raan = orbitA[s * 4 + 2];
-  const u = orbitA[s * 4 + 3] + orbitN[s] * simT;
-  // Same circular-orbit maths as the vertex shader (inertial frame)
+  const k = Math.floor(Math.random() * nDrawn);
+  const inc = orbitA[k * 4 + 1], raan = orbitA[k * 4 + 2];
+  const u = orbitA[k * 4 + 3] + orbitN[k] * simT;
+  // Same circular-orbit maths as the vertex shader (inertial frame, unit vector)
   const ex = Math.cos(u) * Math.cos(raan) - Math.sin(u) * Math.sin(raan) * Math.cos(inc);
   const ey = Math.cos(u) * Math.sin(raan) + Math.sin(u) * Math.cos(raan) * Math.cos(inc);
   const ez = Math.sin(u) * Math.sin(inc);
   const i = flashHead;
-  // Unit vector times re-entry radius, mapped to scene axes (x, z, -y)
+  // Scale to the re-entry radius and map to scene axes (x, z, -y)
   flashPos[i * 3 + 0] = REENTRY_R * ex;
   flashPos[i * 3 + 1] = REENTRY_R * ez;
   flashPos[i * 3 + 2] = -REENTRY_R * ey;
@@ -438,7 +439,6 @@ function frame(now) {
     flashGeo.attributes.birth.needsUpdate = true;
   }
   flashMat.uniforms.uNow.value = nowS;
-
   // Earth spins under the (inertial) satellites; texture offset puts the
   // sub-solar point at local noon at the start time.
   earth.rotation.y = (simT / SIDEREAL_DAY_S) * Math.PI * 2 + Math.PI;

@@ -1,7 +1,5 @@
 # A Million Suns in Orbit — Part 1: The Math
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/EceOzen/million-suns/blob/main/orbital-dc-part1/part1_the_math.ipynb)
-
 Back-of-the-envelope physics for SpaceX's million-satellite orbital data center (Starmind).
 
 - `part1_the_math.ipynb` — the narrative notebook (executed, with figures)
